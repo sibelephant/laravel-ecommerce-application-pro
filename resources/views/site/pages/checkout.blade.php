@@ -20,6 +20,7 @@
             </div>
             <form action="{{ route('checkout.place.order') }}" method="POST" role="form">
                 @csrf
+                <input type="hidden" name="checkout_key" value="{{ $checkoutKey }}">
                 <div class="row">
                     <div class="col-md-8">
                         <div class="card">

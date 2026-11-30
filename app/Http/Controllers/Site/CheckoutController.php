@@ -9,9 +9,13 @@ use App\Contracts\OrderContract;
 use App\Http\Controllers\Controller;
 use App\Services\CartService;
 use App\Http\Requests\PlaceOrderRequest;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use Throwable;
+use App\Services\OrderInventoryService;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Log;
+use RuntimeException;
+use UnexpectedValueException;
 
 class CheckoutController extends Controller
 {
@@ -21,15 +25,38 @@ class CheckoutController extends Controller
 
     protected $cart;
 
-    public function __construct(OrderContract $orderRepository, PayPalService $payPal, CartService $cart)
-    {
+    protected $inventory;
+
+    public function __construct(
+        OrderContract $orderRepository,
+        PayPalService $payPal,
+        CartService $cart,
+        OrderInventoryService $inventory
+    ) {
         $this->payPal = $payPal;
         $this->orderRepository = $orderRepository;
         $this->cart = $cart;
+        $this->inventory = $inventory;
     }
 
     public function getCheckout()
     {
+        $currentKey = $this->cart->currentCheckoutKey();
+        if ($currentKey) {
+            $previousOrder = Order::where('checkout_key', $currentKey)
+                ->where('user_id', auth()->id())
+                ->first();
+            if ($previousOrder?->payment_status) {
+                $this->cart->clearItemsForOrder($previousOrder->id);
+            } elseif ($previousOrder
+                && $previousOrder->status === 'pending'
+                && $previousOrder->inventory_status === 'reserved') {
+                return view('site.pages.payment-pending', ['order' => $previousOrder]);
+            } elseif ($previousOrder && $previousOrder->status !== 'pending') {
+                $this->cart->clearCheckoutKey();
+            }
+        }
+
         if ($this->cart->isEmpty()) {
             return redirect()->route('checkout.cart')->with('error', 'Your shopping cart is empty.');
         }
@@ -41,7 +68,10 @@ class CheckoutController extends Controller
                 ->with('error', $exception->errors()['cart'][0] ?? 'Your cart is no longer available.');
         }
 
-        return view('site.pages.checkout', compact('cartTotal'));
+        $signature = $this->cart->getQuoteSignature()
+            ?? throw new RuntimeException('Checkout could not create a cart quote.');
+        $checkoutKey = $this->cart->checkoutKeyFor($signature);
+        return view('site.pages.checkout', compact('cartTotal', 'checkoutKey'));
     }
 
     public function placeOrder(PlaceOrderRequest $request)
@@ -50,24 +80,50 @@ class CheckoutController extends Controller
             return redirect()->route('checkout.cart')->with('error', 'Your shopping cart is empty.');
         }
 
-        $order = $this->orderRepository->storeOrderDetails($request->validated(), (int) $request->user()->id);
+        $validated = $request->validated();
+        $checkoutKey = $validated['checkout_key'];
+        unset($validated['checkout_key']);
+
+        if (!$this->cart->hasCheckoutKey($checkoutKey)) {
+            throw ValidationException::withMessages([
+                'checkout_key' => 'Your checkout session has expired. Review your order and try again.',
+            ]);
+        }
+
+        $order = $this->orderRepository->storeOrderDetails(
+            $validated,
+            (int) $request->user()->id,
+            $checkoutKey
+        );
+
+        if ($order->payment_status) {
+            $this->cart->clearItemsForOrder($order->id);
+
+            return view('site.pages.success', compact('order'));
+        }
 
         try {
             $payment = $this->payPal->createOrder($order);
-        } catch (Throwable) {
-            $order->status = 'decline';
-            $order->save();
+        } catch (ConnectionException|RequestException|UnexpectedValueException $exception) {
+            Log::warning('PayPal order creation failed.', [
+                'order_id' => $order->id,
+                'exception' => $exception::class,
+            ]);
 
             return redirect()->route('checkout.index')
                 ->with('error', 'We could not start your payment. Please try again.');
         }
 
-        $order->paypal_order_id = $payment['id'];
-        $order->save();
-        $this->cart->rememberOrderItems(
-            $order->id,
-            $this->cart->getContent()->pluck('id')->all()
-        );
+        if ($order->paypal_order_id !== null && $order->paypal_order_id !== $payment['id']) {
+            throw new UnexpectedValueException('PayPal returned a different order for the same checkout attempt.');
+        }
+
+        if ($order->paypal_order_id === null) {
+            $order->paypal_order_id = $payment['id'];
+            $order->save();
+        }
+
+        $this->cart->rememberOrderItems($order->id, $this->cart->getContent()->pluck('id')->all());
 
         return redirect()->away($payment['approval_url']);
     }
@@ -81,48 +137,39 @@ class CheckoutController extends Controller
             ->where('user_id', $request->user()->id)
             ->firstOrFail();
         if ($order->status === 'processing' && $order->payment_status) {
+            $this->cart->clearItemsForOrder($order->id);
+
             return view('site.pages.success', compact('order'));
+        }
+        if ($order->status === 'decline') {
+            return redirect()->route('checkout.index')
+                ->with('error', 'PayPal confirmed that payment did not complete. Review your cart before trying again.');
         }
         abort_unless($order->status === 'pending' && !$order->payment_status, 404);
 
         try {
+            $this->inventory->reserve($order);
+        } catch (ValidationException $exception) {
+            $this->inventory->declineBeforeCapture($order);
+
+            return redirect()->route('checkout.index')
+                ->with('error', $exception->errors()['cart'][0] ?? 'Your order is no longer available.');
+        }
+
+        try {
             $capture = $this->payPal->completePayment($order);
-        } catch (Throwable) {
-            return redirect()->route('checkout.index')
-                ->with('error', 'PayPal could not confirm your payment. Please contact support if you were charged.');
+        } catch (ConnectionException|RequestException|UnexpectedValueException $exception) {
+            Log::warning('PayPal capture is awaiting reconciliation.', [
+                'order_id' => $order->id,
+                'exception' => $exception::class,
+            ]);
+
+            return response()->view('site.pages.payment-pending', compact('order'), 202);
         }
 
-        $paymentCompletedNow = false;
-        $order = DB::transaction(function () use ($order, $capture, $token, $request, &$paymentCompletedNow) {
-            $lockedOrder = Order::lockForUpdate()->findOrFail($order->id);
-            if ((int) $lockedOrder->user_id !== (int) $request->user()->id
-                || $lockedOrder->paypal_order_id !== $token) {
-                return null;
-            }
-            if ($lockedOrder->status === 'processing' && $lockedOrder->payment_status) {
-                return $lockedOrder;
-            }
-            if ($lockedOrder->status !== 'pending' || $lockedOrder->payment_status) {
-                return null;
-            }
+        $order = $this->inventory->complete($order, $capture['capture_id']);
+        $this->cart->clearItemsForOrder($order->id);
 
-            $lockedOrder->status = 'processing';
-            $lockedOrder->payment_status = true;
-            $lockedOrder->payment_method = 'PayPal - '.$capture['capture_id'];
-            $lockedOrder->save();
-            $paymentCompletedNow = true;
-
-            return $lockedOrder;
-        });
-
-        if (!$order) {
-            return redirect()->route('checkout.index')
-                ->with('error', 'This order is no longer pending.');
-        }
-
-        if ($paymentCompletedNow) {
-            $this->cart->clearItemsForOrder($order->id);
-        }
         return view('site.pages.success', compact('order'));
     }
 }

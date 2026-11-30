@@ -9,7 +9,8 @@ class Order extends Model
     protected $table = 'orders';
 
     protected $fillable = [
-        'order_number', 'paypal_order_id', 'user_id', 'status', 'grand_total', 'item_count', 'payment_status', 'payment_method',
+        'order_number', 'paypal_order_id', 'checkout_key', 'checkout_signature', 'checkout_payload_hash',
+        'inventory_status', 'user_id', 'status', 'grand_total', 'item_count', 'payment_status', 'payment_method',
         'first_name', 'last_name', 'address', 'city', 'country', 'post_code', 'phone_number', 'notes'
     ];
 

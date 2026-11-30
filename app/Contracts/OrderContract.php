@@ -4,7 +4,7 @@ namespace App\Contracts;
 
 interface OrderContract
 {
-    public function storeOrderDetails(array $params, int $userId);
+    public function storeOrderDetails(array $params, int $userId, string $checkoutKey);
 
     public function quoteCart(): string;
 

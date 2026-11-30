@@ -58,6 +58,12 @@ touch database/database.sqlite
 
 Set the payment credentials and currency in the admin settings, or use the settings table seed values. The application uses PayPal sandbox mode when `PAYPAL_MODE=sandbox`.
 
+Configure a PayPal webhook for `PAYMENT.CAPTURE.COMPLETED` at `https://your-domain/api/webhooks/paypal`, then set its ID as `PAYPAL_WEBHOOK_ID` in `.env`. Run Laravel's scheduler every minute so pending captures can also be reconciled:
+
+```cron
+* * * * * cd /path/to/application && php artisan schedule:run >> /dev/null 2>&1
+```
+
 ## Development
 
 ```bash

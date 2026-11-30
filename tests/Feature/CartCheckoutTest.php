@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Services\PayPalService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class CartCheckoutTest extends TestCase
@@ -64,11 +65,17 @@ class CartCheckoutTest extends TestCase
         });
 
         $this->actingAs($user)
+            ->get(route('checkout.index'))
+            ->assertOk();
+        $checkoutKey = session('cart.checkout_key');
+
+        $this->actingAs($user)
             ->from('/checkout')
-            ->post(route('checkout.place.order'), [])
+            ->post(route('checkout.place.order'), ['checkout_key' => $checkoutKey])
             ->assertSessionHasErrors(['first_name', 'last_name', 'address']);
 
         $billing = [
+            'checkout_key' => $checkoutKey,
             'first_name' => 'Casey',
             'last_name' => 'Customer',
             'address' => '1 Example Street',
@@ -91,10 +98,53 @@ class CartCheckoutTest extends TestCase
         $this->assertSame(85.0, (float) $order->items->first()->price);
     }
 
+    public function test_repeated_checkout_submission_reuses_the_same_order(): void
+    {
+        $user = User::factory()->create();
+        $product = $this->product(quantity: 3, price: '10.00', salePrice: '10.00');
+        $this->actingAs($user)->post(route('product.add.cart'), [
+            'productId' => $product->id,
+            'qty' => 1,
+        ])->assertRedirect();
+        $this->get(route('checkout.index'))->assertOk();
+        $checkoutKey = session('cart.checkout_key');
+
+        $this->mock(PayPalService::class, function ($mock): void {
+            $mock->shouldReceive('createOrder')->twice()->andReturn([
+                'id' => 'PAYPAL-IDEMPOTENT-ORDER',
+                'approval_url' => 'https://www.sandbox.paypal.com/checkoutnow',
+            ]);
+        });
+
+        $billing = [
+            'checkout_key' => $checkoutKey,
+            'first_name' => 'Casey',
+            'last_name' => 'Customer',
+            'address' => '1 Example Street',
+            'city' => 'London',
+            'country' => 'United Kingdom',
+            'post_code' => 'AB1 2CD',
+            'phone_number' => '020 0000 0000',
+        ];
+
+        $this->post(route('checkout.place.order'), $billing)
+            ->assertRedirect('https://www.sandbox.paypal.com/checkoutnow');
+        $this->post(route('checkout.place.order'), $billing)
+            ->assertRedirect('https://www.sandbox.paypal.com/checkoutnow');
+
+        $this->assertDatabaseCount('orders', 1);
+        $this->assertDatabaseCount('order_items', 1);
+        $this->assertDatabaseHas('orders', [
+            'checkout_key' => $checkoutKey,
+            'paypal_order_id' => 'PAYPAL-IDEMPOTENT-ORDER',
+        ]);
+    }
+
     public function test_empty_cart_cannot_create_an_order(): void
     {
         $this->actingAs(User::factory()->create())
             ->post(route('checkout.place.order'), [
+                'checkout_key' => (string) Str::uuid(),
                 'first_name' => 'Casey',
                 'last_name' => 'Customer',
                 'address' => '1 Example Street',
@@ -117,6 +167,8 @@ class CartCheckoutTest extends TestCase
             'qty' => 2,
             'price' => '0.01',
         ])->assertRedirect();
+        $this->actingAs($user)->get(route('checkout.index'))->assertOk();
+        $checkoutKey = session('cart.checkout_key');
         $product->update(['quantity' => 1]);
 
         $this->mock(PayPalService::class, function ($mock): void {
@@ -125,6 +177,7 @@ class CartCheckoutTest extends TestCase
 
         $this->actingAs($user)
             ->post(route('checkout.place.order'), [
+                'checkout_key' => $checkoutKey,
                 'first_name' => 'Casey',
                 'last_name' => 'Customer',
                 'address' => '1 Example Street',
@@ -171,6 +224,7 @@ class CartCheckoutTest extends TestCase
 
         $product->update(['sale_price' => '15.00']);
         $billing = [
+            'checkout_key' => session('cart.checkout_key'),
             'first_name' => 'Casey',
             'last_name' => 'Customer',
             'address' => '1 Example Street',
@@ -185,6 +239,7 @@ class CartCheckoutTest extends TestCase
         $this->assertDatabaseCount('orders', 0);
 
         $this->get(route('checkout.index'))->assertOk()->assertSee('30.00');
+        $billing['checkout_key'] = session('cart.checkout_key');
         $this->post(route('checkout.place.order'), $billing)
             ->assertRedirect('https://www.sandbox.paypal.com/checkoutnow');
 
@@ -256,6 +311,7 @@ class CartCheckoutTest extends TestCase
         }
 
         $this->assertCount(2, session('cart.items'));
+        $this->actingAs($user)->get(route('checkout.index'))->assertOk();
 
         $this->mock(PayPalService::class, function ($mock): void {
             $mock->shouldReceive('createOrder')->once()->andReturn([
@@ -265,6 +321,7 @@ class CartCheckoutTest extends TestCase
         });
 
         $this->actingAs($user)->post(route('checkout.place.order'), [
+            'checkout_key' => session('cart.checkout_key'),
             'first_name' => 'Casey',
             'last_name' => 'Customer',
             'address' => '1 Example Street',

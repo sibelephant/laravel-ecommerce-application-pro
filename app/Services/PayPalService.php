@@ -10,9 +10,15 @@ use UnexpectedValueException;
 
 class PayPalService
 {
+    private ?string $accessToken = null;
+
+    private int $accessTokenExpiresAt = 0;
+
     public function createOrder(Order $order): array
     {
-        $response = $this->api()->withHeader('Prefer', 'return=representation')
+        $response = $this->api()
+            ->withHeader('PayPal-Request-Id', $this->requestId('create', $order->order_number))
+            ->withHeader('Prefer', 'return=representation')
             ->post('/v2/checkout/orders', [
                 'intent' => 'CAPTURE',
                 'purchase_units' => [$this->purchaseUnit($order)],
@@ -53,34 +59,126 @@ class PayPalService
             throw new UnexpectedValueException('The order has no PayPal order ID.');
         }
 
-        $requestId = substr(hash('sha256', 'capture:'.$orderId), 0, 36);
         $response = $this->api()
-            ->withHeader('PayPal-Request-Id', $requestId)
+            ->withHeader('PayPal-Request-Id', $this->requestId('capture', $orderId))
             ->withHeader('Prefer', 'return=representation')
             ->post('/v2/checkout/orders/'.rawurlencode($orderId).'/capture', [])
             ->throw()
             ->json();
 
+        return $this->captureDetails($order, $response);
+    }
+
+    public function inspectOrder(Order $order): array
+    {
+        $orderId = $order->paypal_order_id;
+        if (!is_string($orderId) || $orderId === '') {
+            throw new UnexpectedValueException('The order has no PayPal order ID.');
+        }
+
+        $response = $this->api()
+            ->get('/v2/checkout/orders/'.rawurlencode($orderId))
+            ->throw()
+            ->json();
+
+        $purchaseUnit = $response['purchase_units'][0] ?? [];
+        if (($response['id'] ?? null) !== $orderId
+            || ($purchaseUnit['invoice_id'] ?? null) !== $order->order_number) {
+            throw new UnexpectedValueException('PayPal returned a different order.');
+        }
+
+        $status = $response['status'] ?? null;
+        $captureStatus = $purchaseUnit['payments']['captures'][0]['status'] ?? null;
+        if ($captureStatus === 'DECLINED') {
+            return ['status' => 'DECLINED'];
+        }
+
+        if ($status === 'COMPLETED') {
+            return ['status' => $status] + $this->captureDetails($order, $response);
+        }
+
+        return ['status' => $status];
+    }
+
+    public function verifyWebhookSignature(array $headers, array $event): bool
+    {
+        $webhookId = config('services.paypal.webhook_id');
+        if (!is_string($webhookId) || $webhookId === '') {
+            throw new RuntimeException('The PayPal webhook ID is not configured.');
+        }
+
+        $values = [
+            'auth_algo' => $headers['auth_algo'] ?? null,
+            'cert_url' => $headers['cert_url'] ?? null,
+            'transmission_id' => $headers['transmission_id'] ?? null,
+            'transmission_sig' => $headers['transmission_sig'] ?? null,
+            'transmission_time' => $headers['transmission_time'] ?? null,
+        ];
+        foreach ($values as $value) {
+            if (!is_string($value) || $value === '') {
+                return false;
+            }
+        }
+
+        $response = $this->api()
+            ->post('/v1/notifications/verify-webhook-signature', [
+                ...$values,
+                'webhook_id' => $webhookId,
+                'webhook_event' => $event,
+            ])
+            ->throw()
+            ->json();
+
+        return ($response['verification_status'] ?? null) === 'SUCCESS';
+    }
+
+    public function captureFromWebhook(Order $order, array $capture): array
+    {
+        $relatedOrderId = $capture['supplementary_data']['related_ids']['order_id'] ?? null;
+        if ($relatedOrderId !== $order->paypal_order_id
+            || ($capture['status'] ?? null) !== 'COMPLETED'
+            || ($capture['invoice_id'] ?? null) !== $order->order_number
+            || !is_string($capture['id'] ?? null)
+            || $capture['id'] === '') {
+            throw new UnexpectedValueException('PayPal webhook does not match the stored order.');
+        }
+
+        $this->validateCaptureAmount($order, $capture['amount'] ?? []);
+
+        return ['capture_id' => $capture['id']];
+    }
+
+    private function captureDetails(Order $order, array $response): array
+    {
+        $orderId = $order->paypal_order_id;
         $purchaseUnit = $response['purchase_units'][0] ?? [];
         $capture = $purchaseUnit['payments']['captures'][0] ?? [];
-        $capturedAmount = $capture['amount'] ?? [];
-        $expectedCents = $this->toCents($order->grand_total);
-        $actualCents = $this->toCents($capturedAmount['value'] ?? null);
-        $currency = strtoupper((string) config('settings.currency_code'));
 
         if (($response['id'] ?? null) !== $orderId
             || ($response['status'] ?? null) !== 'COMPLETED'
             || ($capture['status'] ?? null) !== 'COMPLETED'
             || ($purchaseUnit['invoice_id'] ?? null) !== $order->order_number
             || !is_string($capture['id'] ?? null)
-            || $capture['id'] === ''
-            || $expectedCents === null
-            || $actualCents !== $expectedCents
-            || strtoupper((string) ($capturedAmount['currency_code'] ?? '')) !== $currency) {
+            || $capture['id'] === '') {
             throw new UnexpectedValueException('PayPal did not confirm the expected order capture.');
         }
 
+        $this->validateCaptureAmount($order, $capture['amount'] ?? []);
+
         return ['capture_id' => $capture['id']];
+    }
+
+    private function validateCaptureAmount(Order $order, array $amount): void
+    {
+        $expectedCents = $this->toCents($order->grand_total);
+        $actualCents = $this->toCents($amount['value'] ?? null);
+        $currency = strtoupper((string) config('settings.currency_code'));
+
+        if ($expectedCents === null
+            || $actualCents !== $expectedCents
+            || strtoupper((string) ($amount['currency_code'] ?? '')) !== $currency) {
+            throw new UnexpectedValueException('PayPal capture amount or currency does not match the order.');
+        }
     }
 
     private function purchaseUnit(Order $order): array
@@ -150,21 +248,32 @@ class PayPalService
             ? 'https://api-m.paypal.com'
             : 'https://api-m.sandbox.paypal.com';
 
-        $token = Http::asForm()
-            ->withBasicAuth($clientId, $secret)
-            ->timeout(15)
-            ->post($baseUrl.'/v1/oauth2/token', ['grant_type' => 'client_credentials'])
-            ->throw()
-            ->json('access_token');
+        if ($this->accessToken === null || time() >= $this->accessTokenExpiresAt) {
+            $tokenResponse = Http::asForm()
+                ->withBasicAuth($clientId, $secret)
+                ->timeout(15)
+                ->post($baseUrl.'/v1/oauth2/token', ['grant_type' => 'client_credentials'])
+                ->throw()
+                ->json();
+            $token = $tokenResponse['access_token'] ?? null;
 
-        if (!is_string($token) || $token === '') {
-            throw new UnexpectedValueException('PayPal did not return an access token.');
+            if (!is_string($token) || $token === '') {
+                throw new UnexpectedValueException('PayPal did not return an access token.');
+            }
+
+            $this->accessToken = $token;
+            $this->accessTokenExpiresAt = time() + max(60, (int) ($tokenResponse['expires_in'] ?? 300) - 60);
         }
 
         return Http::baseUrl($baseUrl)
             ->acceptJson()
-            ->withToken($token)
+            ->withToken($this->accessToken)
             ->timeout(15);
+    }
+
+    private function requestId(string $action, string $key): string
+    {
+        return substr(hash('sha256', $action.':'.$key), 0, 36);
     }
 
     private function toCents(mixed $amount): ?int

@@ -18,9 +18,9 @@ class OrderRepository extends BaseRepository implements OrderContract
         $this->model = $model;
     }
 
-    public function storeOrderDetails(array $params, int $userId)
+    public function storeOrderDetails(array $params, int $userId, string $checkoutKey)
     {
-        return DB::transaction(function () use ($params, $userId) {
+        return DB::transaction(function () use ($params, $userId, $checkoutKey) {
             $quote = $this->buildCartQuote(true);
             $displayedSignature = $this->cart->getQuoteSignature();
 
@@ -31,8 +31,27 @@ class OrderRepository extends BaseRepository implements OrderContract
                 ]);
             }
 
+            $existingOrder = Order::where('checkout_key', $checkoutKey)->lockForUpdate()->first();
+            $payloadHash = hash('sha256', json_encode($params, JSON_THROW_ON_ERROR));
+            if ($existingOrder) {
+                if ((int) $existingOrder->user_id !== $userId
+                    || $existingOrder->checkout_signature !== $quote['signature']
+                    || $existingOrder->checkout_payload_hash !== $payloadHash
+                    || $existingOrder->status !== 'pending') {
+                    throw ValidationException::withMessages([
+                        'checkout_key' => 'This checkout attempt has changed. Review your order and try again.',
+                    ]);
+                }
+
+                return $existingOrder->load('user', 'items.product');
+            }
+
             $order = Order::create([
                 'order_number' => 'ORD-'.strtoupper((string) Str::uuid()),
+                'checkout_key' => $checkoutKey,
+                'checkout_signature' => $quote['signature'],
+                'checkout_payload_hash' => $payloadHash,
+                'inventory_status' => 'not_reserved',
                 'user_id' => $userId,
                 'status' => 'pending',
                 'grand_total' => $quote['total'],
@@ -143,6 +162,7 @@ class OrderRepository extends BaseRepository implements OrderContract
                 'product_id' => $product->id,
                 'quantity' => $item->quantity,
                 'price' => number_format($lineCents / 100, 2, '.', ''),
+                'attribute_ids' => $selectedAttributeIds,
             ];
             $quoteRows[] = [
                 $item->id,

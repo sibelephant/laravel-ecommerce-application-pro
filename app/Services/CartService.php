@@ -3,12 +3,15 @@
 namespace App\Services;
 
 use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 
 class CartService
 {
     private const SESSION_KEY = 'cart.items';
     private const ORDER_ITEMS_KEY = 'cart.order_items';
     private const QUOTE_KEY = 'cart.quote_signature';
+    private const CHECKOUT_KEY = 'cart.checkout_key';
+    private const CHECKOUT_SIGNATURE_KEY = 'cart.checkout_signature';
 
     public function add(
         string $id,
@@ -45,6 +48,7 @@ class CartService
     {
         session()->forget(self::SESSION_KEY);
         $this->clearQuote();
+        $this->clearCheckoutKey();
     }
 
     public function rememberQuote(string $signature): void
@@ -60,6 +64,41 @@ class CartService
     public function clearQuote(): void
     {
         session()->forget(self::QUOTE_KEY);
+    }
+
+    public function checkoutKeyFor(string $signature): string
+    {
+        $key = session(self::CHECKOUT_KEY);
+        $currentSignature = session(self::CHECKOUT_SIGNATURE_KEY);
+
+        if (!is_string($key) || !is_string($currentSignature) || !hash_equals($currentSignature, $signature)) {
+            $key = (string) Str::uuid();
+            session([
+                self::CHECKOUT_KEY => $key,
+                self::CHECKOUT_SIGNATURE_KEY => $signature,
+            ]);
+        }
+
+        return $key;
+    }
+
+    public function hasCheckoutKey(string $key): bool
+    {
+        $sessionKey = session(self::CHECKOUT_KEY);
+
+        return is_string($sessionKey) && hash_equals($sessionKey, $key);
+    }
+
+    public function currentCheckoutKey(): ?string
+    {
+        $key = session(self::CHECKOUT_KEY);
+
+        return is_string($key) ? $key : null;
+    }
+
+    public function clearCheckoutKey(): void
+    {
+        session()->forget([self::CHECKOUT_KEY, self::CHECKOUT_SIGNATURE_KEY]);
     }
 
     public function rememberOrderItems(int|string $orderId, array $itemIds): void
@@ -88,6 +127,7 @@ class CartService
 
         unset($orders[(string) $orderId]);
         $this->clearQuote();
+        $this->clearCheckoutKey();
         if ($orders === []) {
             session()->forget(self::ORDER_ITEMS_KEY);
         } else {

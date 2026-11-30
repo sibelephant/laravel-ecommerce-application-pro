@@ -14,6 +14,7 @@ class PlaceOrderRequest extends FormRequest
     public function rules(): array
     {
         return [
+            'checkout_key' => ['required', 'uuid'],
             'first_name' => ['required', 'string', 'max:255'],
             'last_name' => ['required', 'string', 'max:255'],
             'address' => ['required', 'string', 'max:2000'],

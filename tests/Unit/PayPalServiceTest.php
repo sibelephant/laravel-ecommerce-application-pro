@@ -106,6 +106,55 @@ class PayPalServiceTest extends TestCase
         app(PayPalService::class)->completePayment($this->orderWithItems());
     }
 
+    public function test_it_reports_a_declined_capture_when_reconciling_an_order(): void
+    {
+        Http::fake([
+            'api-m.sandbox.paypal.com/v1/oauth2/token' => Http::response(['access_token' => 'token']),
+            'api-m.sandbox.paypal.com/v2/checkout/orders/PAYPAL-ORDER-1' => Http::response([
+                'id' => 'PAYPAL-ORDER-1',
+                'status' => 'COMPLETED',
+                'purchase_units' => [[
+                    'invoice_id' => 'ORD-1',
+                    'payments' => [
+                        'captures' => [[
+                            'id' => 'CAPTURE-DECLINED',
+                            'status' => 'DECLINED',
+                            'amount' => ['currency_code' => 'GBP', 'value' => '42.50'],
+                        ]],
+                    ],
+                ]],
+            ]),
+        ]);
+
+        $this->assertSame(
+            ['status' => 'DECLINED'],
+            app(PayPalService::class)->inspectOrder($this->orderWithItems())
+        );
+    }
+
+    public function test_it_validates_a_capture_from_a_webhook(): void
+    {
+        $order = $this->orderWithItems();
+        $capture = [
+            'id' => 'CAPTURE-WEBHOOK-1',
+            'status' => 'COMPLETED',
+            'invoice_id' => 'ORD-1',
+            'supplementary_data' => [
+                'related_ids' => ['order_id' => 'PAYPAL-ORDER-1'],
+            ],
+            'amount' => ['currency_code' => 'GBP', 'value' => '42.50'],
+        ];
+
+        $this->assertSame(
+            ['capture_id' => 'CAPTURE-WEBHOOK-1'],
+            app(PayPalService::class)->captureFromWebhook($order, $capture)
+        );
+
+        $capture['amount']['value'] = '42.51';
+        $this->expectException(UnexpectedValueException::class);
+        app(PayPalService::class)->captureFromWebhook($order, $capture);
+    }
+
     private function orderWithItems(): Order
     {
         $order = new Order([
